@@ -1,0 +1,72 @@
+# Build and test Spring Web Services on GitHub Actions.
+# Upstream has no GitHub Actions CI; this mirrors its Jenkins "Test: baseline"
+# stage (ci/test.sh: ./mvnw -s settings.xml -Pjakarta-ee-10,... clean dependency:list test -Dsort -B -U)
+# on the JDK pinned in .sdkmanrc (17, Liberica), extended to `verify` so the jars are packaged.
+# The `convergence` profile (enforcer + duplicate-finder gates) is left off: it runs no tests.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: liberica
+          java-version: "17"
+          cache: maven
+
+      - name: Disable Develocity extension (remote build cache / build scans to ge.spring.io)
+        # The extension's build cache could restore surefire results instead of running the tests.
+        run: rm -f .mvn/extensions.xml .mvn/develocity.xml
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s settings.xml -B -Pjakarta-ee-10 -pl spring-ws-core -am clean verify \
+              -Dtest="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s settings.xml -B -U -Pjakarta-ee-10 clean dependency:list verify -Dsort
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          from collections import defaultdict
+          tot = defaultdict(int); skipped = []
+          for f in sorted(glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)):
+              r = ET.parse(f).getroot()
+              mod = f.split('/target/')[0]
+              for k in ('tests', 'failures', 'errors', 'skipped'):
+                  tot[(mod, k)] += int(r.get(k, 0)); tot[k] += int(r.get(k, 0))
+              for tc in r.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      skipped.append((tc.get('classname'), tc.get('name'), (s.get('message') or '').strip() or 'no message (@Disabled or assumption without message)'))
+          print('==== Surefire results per module ====')
+          for mod in sorted({k[0] for k in tot if isinstance(k, tuple)}):
+              print(f"{mod}: tests={tot[(mod,'tests')]} failures={tot[(mod,'failures')]} errors={tot[(mod,'errors')]} skipped={tot[(mod,'skipped')]}")
+          print('==== Skipped tests (class#method: reason) ====')
+          for c, n, m in skipped:
+              print(f"SKIPPED {c}#{n}: {m}")
+          passed = tot['tests'] - tot['failures'] - tot['errors'] - tot['skipped']
+          print(f"==== TOTAL: tests={tot['tests']} passed={passed} failures={tot['failures']} errors={tot['errors']} skipped={tot['skipped']} ====")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-ws-core-jar
+          path: spring-ws-core/target/spring-ws-core-*.jar
+          if-no-files-found: error
